@@ -2,7 +2,8 @@
  * PortWatch VI -> Telegram (Google Apps Script)
  *
  * Checa https://portwatch-vi.xyz a cada 5 minutos e manda uma mensagem no Telegram quando a
- * porcentagem do projeto líder muda, ou quando outro projeto assume a liderança.
+ * nota da versão líder do ranking dos testadores (PortWatch Lab) muda, ou quando outra versão
+ * assume a liderança.
  *
  * Como usar (detalhes em apps_script/LEIA-ME.md):
  *   1. Preencha TELEGRAM_BOT_TOKEN e TELEGRAM_CHAT_ID abaixo.
@@ -13,11 +14,14 @@
 const TELEGRAM_BOT_TOKEN = 'COLE_AQUI_O_TOKEN_DO_BOT';
 const TELEGRAM_CHAT_ID = 'COLE_AQUI_O_CHAT_ID';
 const INTERVALO_MINUTOS = 5;          // 1, 5, 10, 15 ou 30
-const AVISAR_QUANDO_SO_FPS_MUDA = false;
-const TRADUZIR_PARA_PORTUGUES = true;  // o site escreve os detalhes em inglês; traduz com o Google Tradutor
+// A nota dos testadores é recalculada a cada ~15 min e oscila um pouco a cada novo relato.
+// Só avisa quando ela se afasta pelo menos isto (em pontos) da última nota avisada.
+// Troca de líder sempre avisa. Use 0 para avisar qualquer mudança, mesmo de 0.1.
+const VARIACAO_MINIMA = 0.5;
+const TRADUZIR_PARA_PORTUGUES = true;  // textos em inglês do site passam pelo Google Tradutor
 
 const BASE_URL = 'https://portwatch-vi.xyz';
-const STATE_KEY = 'portwatch_state';
+const STATE_KEY = 'portwatch_lab_state';
 
 // ---------------------------------------------------------------------------------------
 // Funções para rodar pelo editor
@@ -52,129 +56,91 @@ function verificar() {
 }
 
 // ---------------------------------------------------------------------------------------
-// Modelo de pontuação (o mesmo de https://portwatch-vi.xyz/assets/js/scoring.js)
+// Ranking dos testadores (mesmas regras de assets/js/app.js e lab-engine.js do site)
 // ---------------------------------------------------------------------------------------
 
-const MILESTONES = [
-  ['groundwork', 'Preparação', 0],
-  ['loads', 'Exe rodando', 10],
-  ['boots', 'Primeiro frame', 20],
-  ['menu', 'Menu principal', 30],
-  ['world', 'No mundo', 40],
-  ['playable', 'Jogável', 50],
-  ['complete', 'Completo', 100],
-];
-const TICK = Object.fromEntries(MILESTONES.map((m) => [m[0], m[2]]));
-const MILESTONE_LABEL = Object.fromEntries(MILESTONES.map((m) => [m[0], m[1]]));
-const LADDER = ['loads', 'boots', 'menu', 'world', 'playable'];
-const TRACK_WEIGHTS = { story: 0.35, render: 0.25, perf: 0.2, stability: 0.2 };
-const GROUNDWORK_WEIGHTS = { loader: 0.2, shaders: 0.28, graphics: 0.32, proven: 0.2 };
-const STORY_STEPS = [
-  [0, 'Preso no início'],
-  [0.1, 'Prólogo concluído'],
-  [0.25, 'Primeiras missões'],
-  [0.4, 'Primeiro ato'],
-  [0.6, 'Metade da história'],
-  [0.85, 'História principal até os créditos'],
-  [1, '100% concluído'],
-];
-const RENDER_STEPS = [
-  [0, 'Preto ou quebrado'],
-  [0.25, 'Formas desenhadas, quase sem luz ou pretas'],
-  [0.5, 'Iluminado, mas faltam efeitos importantes'],
-  [0.75, 'Quase igual ao console, falhas pequenas'],
-  [1, 'Igual ao console'],
-];
-const STABILITY = {
-  unknown: ['Desconhecida', 0],
-  constant: ['Trava o tempo todo', 0],
-  often: ['Trava com frequência', 0.25],
-  sometimes: ['Trava às vezes', 0.55],
-  rarely: ['Raramente trava', 0.8],
-  stable: ['Estável', 1],
+const LAB_MIN_TESTERS = 25;     // testadores num modo (RT ligado/desligado) para entrar no ranking
+const LADDER_SHARE = 50;        // nota a partir da qual uma versão é "Jogável"
+const FIDELITY_FULL_FPS = 20;   // abaixo disso a fidelidade gráfica conta só em parte
+const LAB_MODES = ['on', 'off'];
+const LAB_PARTS = ['perf', 'render', 'memory'];
+const PART_FIELDS = { perf: ['fps'], render: ['render'], memory: ['vramGb', 'ramGb'] };
+
+const STAGE_LABEL = {
+  groundwork: 'Preparação', loads: 'Exe rodando', boots: 'Primeiro frame', menu: 'Menu principal',
+  world: 'No mundo', playable: 'Jogável', complete: 'Completo',
+};
+const RT_LABEL = { on: 'RT ligado', off: 'RT desligado' };
+const FEATURE_LABEL = {
+  lighting: 'Iluminação', shadows: 'Sombras', textures: 'Texturas', characters: 'Personagens',
+  vegetation: 'Vegetação', water: 'Água', sky: 'Céu', reflections: 'Reflexos',
+  raytracing: 'Ray tracing', vehicles: 'Veículos', hud: 'HUD',
 };
 
-const clamp01 = (v) => (Number.isFinite(+v) ? Math.min(1, Math.max(0, +v)) : 0);
+const isNum_ = (v) => v != null && v !== '' && Number.isFinite(+v);
 
-function ladderValue_(v) {
-  if (v === true) return 1;
-  if (v === false || v == null) return 0;
-  return clamp01(v);
+function modeTesters_(entry, mode) {
+  if (mode !== 'on' && mode !== 'off') return Math.max(modeTesters_(entry, 'on'), modeTesters_(entry, 'off'));
+  const m = (entry.modes || {})[mode];
+  const n = entry.rt === mode ? (m && m.testers != null ? m.testers : entry.testers) : (m && m.testers);
+  return n || 0;
 }
 
-function scoreEffort_(effort) {
-  const gwObj = effort.groundwork || {};
-  const gw = Object.keys(GROUNDWORK_WEIGHTS).reduce((s, k) => s + GROUNDWORK_WEIGHTS[k] * clamp01(gwObj[k]), 0);
-  const gta = effort.gta || {};
-  let score = TICK.loads * gw;
-  let reached = 'groundwork';
-  let prevTick = score;
-
-  for (const key of LADDER) {
-    const v = ladderValue_(gta[key]);
-    if (v >= 1) {
-      score = TICK[key];
-      prevTick = score;
-      reached = key;
-      continue;
-    }
-    if (v > 0) score = Math.max(score, prevTick + v * (TICK[key] - prevTick));
-    break;
-  }
-
-  const tracks = {
-    story: clamp01(gta.story),
-    render: clamp01(gta.render),
-    perf: clamp01((+gta.fps || 0) / 30),
-    stability: typeof gta.stability === 'number' ? clamp01(gta.stability) : (STABILITY[gta.stability] || STABILITY.unknown)[1],
-  };
-  const quality = Object.keys(TRACK_WEIGHTS).reduce((s, k) => s + TRACK_WEIGHTS[k] * tracks[k], 0);
-  if (reached === 'playable') {
-    score = TICK.playable + quality * (TICK.complete - TICK.playable);
-    if (quality >= 1) reached = 'complete';
-  }
-  if (Number.isFinite(effort.manualScore)) score = Math.min(100, Math.max(0, effort.manualScore));
-
-  return { score: Math.round(score * 10) / 10, reached: reached };
+function modeEntry_(entry, mode) {
+  const m = (entry.modes || {})[mode];
+  if (m && m.lab) return m;
+  if (entry.rt === mode && entry.lab) return entry;
+  return m ? { lab: { playable: m.score >= LADDER_SHARE }, gta: { fps: m.fps, render: m.render } } : null;
 }
 
-const isPrivate_ = (e) => !(typeof e.repo === 'string' && e.repo.includes('/'));
+function modeMissing_(entry, mode) {
+  const m = modeEntry_(entry, mode);
+  if (!m || !m.lab || !m.lab.playable) return [];
+  return LAB_PARTS.filter((k) => !(PART_FIELDS[k].some((f) => isNum_((m.gta || {})[f])) || (m.need || {})[k] === 0));
+}
 
-function ranked_(efforts) {
-  return efforts
-    .filter((e) => !e.nuked)
-    .map((e) => Object.assign({ effort: e }, scoreEffort_(e)))
-    .sort((a, b) => b.score - a.score || ((b.effort.stats || {}).stars || 0) - ((a.effort.stats || {}).stars || 0));
+function modeCounts_(entry, mode) {
+  return modeTesters_(entry, mode) >= LAB_MIN_TESTERS && !modeMissing_(entry, mode).length;
+}
+
+// A versão vista num modo de RT, com os números só daquele modo.
+function modeView_(b, mode) {
+  const m = (b.modes || {})[mode];
+  if (b.rt === mode) return Object.assign({}, b, { testers: m && m.testers != null ? m.testers : b.testers });
+  if (!(m && m.testers > 0)) return null;
+  if (m.lab) return Object.assign({}, b, m, { rt: mode });
+  const playable = m.score >= LADDER_SHARE;
+  return Object.assign({}, b, {
+    rt: mode, testers: m.testers, withEvidence: null, byVendor: {}, burst: false, features: null,
+    gta: { fps: m.fps, render: m.render }, lab: { score: m.score, reached: playable ? 'playable' : null, playable: playable },
+  });
+}
+
+const byLabScore_ = (a, b) => b.lab.score - a.lab.score || b.testers - a.testers;
+
+/** Versões no ranking, cada uma no seu melhor modo que conta, da maior nota para a menor. */
+function rankLab_(community) {
+  const ranked = [];
+  Object.keys(community.builds || {}).forEach((id) => {
+    const raw = community.builds[id];
+    if ((raw.status || 'testing') !== 'testing') return;
+    const b = Object.assign({}, raw, { id: id, name: raw.name || id });
+    const views = LAB_MODES.map((m) => modeView_(b, m)).filter((v) => v && v.lab && Number.isFinite(v.lab.score));
+    const best = views.filter((v) => modeCounts_(b, v.rt)).sort(byLabScore_)[0];
+    if (best) ranked.push(Object.assign(best, { entry: b }));
+  });
+  return ranked.sort(byLabScore_);
 }
 
 // ---------------------------------------------------------------------------------------
 // Mensagem
 // ---------------------------------------------------------------------------------------
 
-function stepLabel_(steps, v) {
-  v = clamp01(v);
-  let label = steps[0][1];
-  for (const [t, l] of steps) if (v >= t) label = l;
-  return label;
-}
-
-function stabilityLabel_(v) {
-  if (typeof v !== 'number') return (STABILITY[v] || STABILITY.unknown)[0];
-  let best = 'constant';
-  for (const key of Object.keys(STABILITY)) {
-    if (key === 'unknown') continue;
-    if (Math.abs(STABILITY[key][1] - v) <= Math.abs(STABILITY[best][1] - v) + 1e-9) best = key;
-  }
-  return STABILITY[best][0];
-}
-
-// Traduz um texto do inglês para o português. Se o tradutor falhar, devolve o original.
 function tr_(text) {
   if (!TRADUZIR_PARA_PORTUGUES || !text) return text;
   try {
     const out = LanguageApp.translate(String(text), 'en', 'pt');
     if (!out) return text;
-    // o tradutor às vezes devolve entidades HTML (&#39; &quot;); volta para texto puro
     return out.replace(/&#39;/g, "'").replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
   } catch (err) {
     Logger.log('Tradução falhou, mantendo em inglês: ' + err);
@@ -184,27 +150,35 @@ function tr_(text) {
 
 const num_ = (x) => String(Math.round(x * 10) / 10);
 const pct_ = (x) => num_(x) + '%';
+const pct01_ = (x) => Math.round(x * 100) + '%';
 const esc_ = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 const attr_ = (s) => esc_(s).replace(/"/g, '&quot;');
+const intBr_ = (n) => String(Math.round(n)).replace(/\B(?=(\d{3})+(?!\d))/g, '.');
 
-function buildMessage_(tracker, ranked, prev, isTest) {
+function buildLine_(v) {
+  const g = v.gta || {};
+  return pct_(v.lab.score) + ' · ' + RT_LABEL[v.rt] + (isNum_(g.fps) ? ' · ' + num_(+g.fps) + ' FPS' : '') +
+    ' · ' + intBr_(v.testers) + ' testadores';
+}
+
+function buildMessage_(community, tracker, ranked, prev, isTest) {
   const lead = ranked[0];
-  const e = lead.effort;
-  const gta = e.gta || {};
-  const score = lead.score;
-  const playable = lead.reached === 'playable' || lead.reached === 'complete';
+  const g = lead.gta || {};
+  const tk = (lead.lab || {}).tracks || {};
+  const score = lead.lab.score;
   const L = [];
 
   if (isTest) L.push('🧪 <b>PortWatch VI: status atual</b>');
   else if (!prev) L.push('🛰 <b>PortWatch VI: monitoramento iniciado</b>');
-  else if (prev.leader_id !== e.id) L.push('👑 <b>PortWatch VI: NOVO LÍDER!</b>');
-  else L.push((score - prev.score > 0 ? '📈' : '📉') + ' <b>PortWatch VI: a porcentagem do líder mudou</b>');
+  else if (prev.leader_id !== lead.id) L.push('👑 <b>PortWatch VI: NOVO LÍDER!</b>');
+  else L.push((score - prev.score > 0 ? '📈' : '📉') + ' <b>PortWatch VI: a nota do líder mudou</b>');
+  L.push('<i>Ranking dos testadores (PortWatch Lab)</i>');
   L.push('');
 
   if (prev && !isTest) {
     const diff = score - prev.score;
-    const delta = '(' + (diff >= 0 ? '+' : '−') + pct_(Math.abs(diff)) + ')';
-    if (prev.leader_id !== e.id) {
+    const delta = '(' + (diff >= 0 ? '+' : '−') + num_(Math.abs(diff)) + ' pts)';
+    if (prev.leader_id !== lead.id) {
       L.push('<b>' + pct_(prev.score) + '</b> (' + esc_(prev.leader_name || prev.leader_id) + ') → <b>' + pct_(score) + '</b> ' + delta);
     } else {
       L.push('<b>' + pct_(prev.score) + ' → ' + pct_(score) + '</b> ' + delta);
@@ -213,54 +187,96 @@ function buildMessage_(tracker, ranked, prev, isTest) {
     L.push('<b>' + pct_(score) + '</b>');
   }
 
-  const name = e.name || e.id;
-  if (!isPrivate_(e)) {
-    L.push('🏆 <b>' + esc_(name) + '</b> · <a href="https://github.com/' + attr_(e.repo) + '">' + esc_(e.repo) + '</a>');
+  if (typeof lead.repo === 'string' && lead.repo.includes('/')) {
+    const url = /^https?:\/\//.test(lead.repo) ? lead.repo : 'https://github.com/' + lead.repo;
+    L.push('🏆 <b>' + esc_(lead.name) + '</b> · <a href="' + attr_(url) + '">' + esc_(lead.repo) + '</a>');
   } else {
-    L.push('🏆 <b>' + esc_(name) + '</b> · versão privada (sem código público)');
+    L.push('🏆 <b>' + esc_(lead.name) + '</b>');
   }
-  const meta = [MILESTONE_LABEL[lead.reached] || lead.reached];
-  if (e.approach) meta.push(tr_(e.approach));
-  if (e.target) meta.push(tr_(e.target));
-  const ver = { portwatch: 'Verificado pelo PortWatch', 'self-reported': 'Autodeclarado' }[e.verification];
-  if (ver) meta.push(ver);
-  L.push('<i>' + esc_(meta.join(' · ')) + '</i>');
+  L.push('<i>' + esc_((STAGE_LABEL[lead.lab.reached] || lead.lab.reached || '?') + ' · ' + RT_LABEL[lead.rt]) + '</i>');
   L.push('');
 
-  if (playable) {
-    L.push('📖 História: ' + esc_(stepLabel_(STORY_STEPS, gta.story)));
-    L.push('🎨 Gráficos: ' + esc_(stepLabel_(RENDER_STEPS, gta.render)));
-    L.push('⚡ Desempenho: <b>' + (Number.isFinite(+gta.fps) && gta.fps != null ? num_(+gta.fps) : '?') + ' FPS</b>');
-    L.push('🧱 Estabilidade: ' + esc_(stabilityLabel_(gta.stability)));
-    L.push('');
+  // Números dos testadores
+  L.push('👥 ' + intBr_(lead.testers) + ' testadores' +
+    (isNum_(lead.withEvidence) ? ' (' + intBr_(lead.withEvidence) + ' com provas)' : ''));
+  if (isNum_(lead.worksShare)) {
+    L.push('✅ Chega a ' + esc_(STAGE_LABEL[lead.lab.reached] || '?') + ' em ' + pct01_(lead.worksShare) + ' dos PCs testados');
+  }
+  if (isNum_(g.fps)) {
+    const vendors = Object.keys(lead.byVendor || {})
+      .map((k) => [k, lead.byVendor[k]])
+      .filter((x) => x[1] && isNum_(x[1].fps))
+      .sort((a, b) => (b[1].reports || 0) - (a[1].reports || 0))
+      .map((x) => esc_(x[0]) + ' ' + num_(+x[1].fps));
+    L.push('⚡ <b>' + num_(+g.fps) + ' FPS</b>' +
+      (lead.fpsRange ? ' (' + num_(lead.fpsRange[0]) + '–' + num_(lead.fpsRange[1]) + ')' : '') +
+      (vendors.length ? ' · ' + vendors.join(' · ') : ''));
+  }
+  if (isNum_(g.render)) {
+    const counted = isNum_(tk.renderCounted) && tk.renderCounted < tk.render - 0.005;
+    L.push('🎨 Fidelidade gráfica: ' + pct01_(+g.render) +
+      (counted ? ' (conta ' + pct01_(tk.renderCounted) + ' por rodar abaixo de ' + FIDELITY_FULL_FPS + ' FPS)' : ''));
+  }
+  if (isNum_(g.vramGb) || isNum_(g.ramGb)) {
+    const atLeast = lead.memoryAtLeast || {};
+    const parts = [];
+    if (isNum_(g.vramGb)) parts.push((atLeast.vram ? 'mais de ' : '') + num_(+g.vramGb) + ' GB de vídeo');
+    if (isNum_(g.ramGb)) parts.push((atLeast.ram ? 'mais de ' : '') + num_(+g.ramGb) + ' GB de RAM');
+    L.push('💾 Memória: ' + parts.join(' · '));
+  }
+  if (isNum_(lead.crashesPerHour)) L.push('💥 ' + String(Math.round(+lead.crashesPerHour * 100) / 100) + ' travamentos por hora');
+
+  // O outro modo de RT
+  const otherMode = lead.rt === 'on' ? 'off' : 'on';
+  const other = modeView_(lead.entry, otherMode);
+  if (other && other.lab && Number.isFinite(other.lab.score)) {
+    const og = other.gta || {};
+    L.push('🔁 Com ' + RT_LABEL[otherMode] + ': ' + pct_(other.lab.score) +
+      (isNum_(og.fps) ? ' · ' + num_(+og.fps) + ' FPS' : '') + ' (' + intBr_(other.testers) + ' testadores' +
+      (modeCounts_(lead.entry, otherMode) ? '' : ', ainda não conta no ranking') + ')');
   }
 
-  if (e.summary) { L.push(esc_(tr_(e.summary))); L.push(''); }
-  if (e.highlights && e.highlights.length) {
-    L.push('✅ <b>O que funciona</b>');
-    e.highlights.forEach((h) => L.push('• ' + esc_(tr_(h))));
+  // O que está bom e o que está ruim na imagem, segundo os testadores
+  const feats = Object.keys(lead.features || {})
+    .filter((k) => isNum_(lead.features[k]))
+    .map((k) => [FEATURE_LABEL[k] || k, +lead.features[k]])
+    .sort((a, b) => b[1] - a[1]);
+  if (feats.length >= 4) {
     L.push('');
+    L.push('👍 <b>Melhor nos gráficos:</b> ' + feats.slice(0, 3).map((f) => esc_(f[0]) + ' ' + pct01_(f[1])).join(', '));
+    L.push('👎 <b>Pior nos gráficos:</b> ' + feats.slice(-3).reverse().map((f) => esc_(f[0]) + ' ' + pct01_(f[1])).join(', '));
   }
-  if (e.blockers && e.blockers.length) {
-    L.push('❌ <b>O que está travando</b>');
-    e.blockers.forEach((b) => L.push('• ' + esc_(tr_(b))));
+
+  if (lead.burst) {
     L.push('');
+    L.push('⚠️ Muitos relatos desta versão vêm de contas novas; a nota pode estar inflada.');
   }
-  if (e.proof && e.proof.url) {
-    L.push('🎬 <a href="' + attr_(e.proof.url) + '">' + esc_(tr_(e.proof.label) || 'Prova') + '</a>');
+
+  // Análise do PortWatch sobre o projeto, quando existe
+  const effort = lead.effortId && tracker ? (tracker.efforts || []).find((e) => e.id === lead.effortId) : null;
+  if (effort) {
+    if (effort.summary) { L.push(''); L.push(esc_(tr_(effort.summary))); }
+    if (effort.highlights && effort.highlights.length) {
+      L.push('');
+      L.push('✅ <b>O que funciona</b>');
+      effort.highlights.forEach((h) => L.push('• ' + esc_(tr_(h))));
+    }
+    if (effort.blockers && effort.blockers.length) {
+      L.push('');
+      L.push('❌ <b>O que está travando</b>');
+      effort.blockers.forEach((b) => L.push('• ' + esc_(tr_(b))));
+    }
   }
 
   L.push('');
   L.push('<b>Top 3</b>');
-  ranked.slice(0, 3).forEach((s, i) => {
-    const fps = +((s.effort.gta || {}).fps);
-    L.push((i + 1) + '. ' + esc_(s.effort.name || s.effort.id) + (isPrivate_(s.effort) ? ' (privada)' : '') + ': ' +
-      pct_(s.score) + (fps ? ' · ' + num_(fps) + ' FPS' : ''));
-  });
+  ranked.slice(0, 3).forEach((v, i) => L.push((i + 1) + '. ' + esc_(v.name) + ': ' + esc_(buildLine_(v))));
 
   L.push('');
-  L.push('<a href="' + BASE_URL + '/#effort-' + attr_(e.id || '') + '">Abrir no PortWatch</a>' +
-    (tracker.updated ? ' · dados de ' + esc_(tracker.updated) : ''));
+  const totals = community.totals || {};
+  L.push('<a href="' + BASE_URL + '/">Abrir no PortWatch</a>' +
+    (isNum_(totals.testers) ? ' · ' + intBr_(totals.testers) + ' testadores no total' : '') +
+    (community.updated ? ' · dados de ' + esc_(community.updated) : ''));
 
   let text = L.join('\n');
   if (text.length > 4000) text = text.slice(0, 3990) + '\n…';
@@ -271,12 +287,12 @@ function buildMessage_(tracker, ranked, prev, isTest) {
 // Rede / estado
 // ---------------------------------------------------------------------------------------
 
-function fetchTracker_() {
-  const res = UrlFetchApp.fetch(BASE_URL + '/data/tracker.json?ts=' + Date.now(), {
+function fetchJson_(path) {
+  const res = UrlFetchApp.fetch(BASE_URL + path + '?ts=' + Date.now(), {
     muteHttpExceptions: true,
     headers: { 'Cache-Control': 'no-cache' },
   });
-  if (res.getResponseCode() !== 200) throw new Error('Site respondeu HTTP ' + res.getResponseCode());
+  if (res.getResponseCode() !== 200) throw new Error(path + ' respondeu HTTP ' + res.getResponseCode());
   return JSON.parse(res.getContentText('UTF-8'));
 }
 
@@ -301,9 +317,9 @@ function checar_(force) {
     throw new Error('Preencha TELEGRAM_BOT_TOKEN e TELEGRAM_CHAT_ID no topo do código.');
   }
 
-  let tracker;
+  let community;
   try {
-    tracker = fetchTracker_();
+    community = fetchJson_('/data/community.json');
   } catch (err) {
     // Site fora do ar ou lento: tenta de novo na próxima execução, sem gerar e-mail de erro.
     Logger.log('Não consegui ler o site: ' + err);
@@ -311,31 +327,36 @@ function checar_(force) {
     return;
   }
 
-  const ranked = ranked_(tracker.efforts || []);
-  if (!ranked.length) { Logger.log('Nenhum projeto nos dados.'); return; }
+  const ranked = rankLab_(community);
+  if (!ranked.length) { Logger.log('Nenhuma versão no ranking ainda.'); return; }
 
   const lead = ranked[0];
-  const e = lead.effort;
   const current = {
-    leader_id: e.id,
-    leader_name: e.name,
-    score: lead.score,
-    fps: (e.gta || {}).fps == null ? null : (e.gta || {}).fps,
+    leader_id: lead.id,
+    leader_name: lead.name,
+    score: lead.lab.score,
+    rt: lead.rt,
     checked_at: new Date().toISOString(),
   };
   const props = PropertiesService.getScriptProperties();
   const raw = props.getProperty(STATE_KEY);
   const prev = raw ? JSON.parse(raw) : null;
 
-  let changed = !prev || prev.leader_id !== current.leader_id || Number(prev.score) !== current.score;
-  if (AVISAR_QUANDO_SO_FPS_MUDA && prev && prev.leader_id === current.leader_id && prev.fps !== current.fps) changed = true;
+  const changed = !prev || prev.leader_id !== current.leader_id ||
+    Math.abs(current.score - Number(prev.score)) >= Math.max(VARIACAO_MINIMA, 0.05);
 
-  Logger.log('Líder: ' + current.leader_name + ' ' + pct_(current.score) +
-    (prev ? ' (antes: ' + prev.leader_name + ' ' + pct_(prev.score) + ')' : ''));
+  Logger.log('Líder: ' + current.leader_name + ' ' + pct_(current.score) + ' (' + RT_LABEL[current.rt] + ')' +
+    (prev ? ' | último aviso: ' + prev.leader_name + ' ' + pct_(prev.score) : ''));
 
   if (!changed && !force) return;
 
-  sendTelegram_(buildMessage_(tracker, ranked, prev, force));
+  // tracker.json traz a análise do PortWatch (resumo, o que funciona, o que trava), quando a versão tem uma
+  let tracker = null;
+  if (lead.effortId) {
+    try { tracker = fetchJson_('/data/tracker.json'); } catch (err) { Logger.log('Sem tracker.json: ' + err); }
+  }
+
+  sendTelegram_(buildMessage_(community, tracker, ranked, prev, force));
   Logger.log('Mensagem enviada no Telegram.');
   props.setProperty(STATE_KEY, JSON.stringify(current));
 }

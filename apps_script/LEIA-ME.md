@@ -1,7 +1,8 @@
 # Rodando no Google Apps Script (grátis, sem PC ligado)
 
 Usa a sua conta Google. O Google roda o `Code.gs` a cada 5 minutos e manda a mensagem no
-Telegram quando a % do líder muda.
+Telegram quando a nota da versão líder do **ranking dos testadores (PortWatch Lab)** muda,
+ou quando outra versão assume a liderança.
 
 ## Passo a passo (~5 minutos)
 
@@ -35,8 +36,13 @@ Para conferir, clique no ícone de **relógio (Acionadores)** na barra da esquer
 | `instalarGatilho` | (re)cria o gatilho e já faz uma checagem |
 | `removerGatilho` | para o monitor |
 
-No topo do código também dá para mudar `INTERVALO_MINUTOS` (1, 5, 10, 15 ou 30) e
-`AVISAR_QUANDO_SO_FPS_MUDA`. Depois de mudar o intervalo, rode `instalarGatilho` de novo.
+No topo do código também dá para mudar:
+
+- `INTERVALO_MINUTOS` (1, 5, 10, 15 ou 30). Depois de mudar, rode `instalarGatilho` de novo.
+- `VARIACAO_MINIMA` (padrão 0.5): a nota dos testadores oscila um pouco a cada relato novo,
+  então só avisa quando ela se afasta pelo menos isso da última nota avisada. Troca de líder
+  sempre avisa. Use `0` para receber qualquer mudança, mesmo de 0.1.
+- `TRADUZIR_PARA_PORTUGUES`.
 
 ## Atualizar o código
 
@@ -46,9 +52,11 @@ No topo do código também dá para mudar `INTERVALO_MINUTOS` (1, 5, 10, 15 ou 3
 
 ## Observações
 
-- Resumo, "o que funciona" e "o que está travando" vêm em inglês do site e são traduzidos
-  pelo Google Tradutor (`TRADUZIR_PARA_PORTUGUES`). Se a tradução falhar, vão em inglês.
-
+- Como o ranking funciona (igual ao site): cada versão é testada com RT ligado e desligado.
+  Um modo só conta quando tem 25+ testadores e FPS, gráficos e memória medidos; vale o
+  melhor modo de cada versão. Versões privadas ficam fora.
+- Quando o PortWatch tem uma análise da versão (resumo, o que funciona, o que trava), ela vem
+  junto, traduzida pelo Google Tradutor. Se a tradução falhar, vai em inglês.
 - Se o site ficar fora do ar, o script só registra o erro e tenta de novo na próxima execução.
 - Se o Telegram recusar a mensagem (token ou chat_id errado), a execução falha e o Google
   manda um e-mail de aviso.

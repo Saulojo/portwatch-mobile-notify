@@ -10,6 +10,10 @@ link de prova (vídeo/post) e o top 3.
 > **Forma recomendada de rodar sem deixar o PC ligado:** Google Apps Script. Veja
 > [apps_script/LEIA-ME.md](apps_script/LEIA-ME.md). O workflow do GitHub Actions abaixo foi
 > desativado porque o agendador do GitHub nunca disparou neste repositório.
+>
+> **Atenção:** desde 30/11 o site ranqueia pelas notas dos testadores (PortWatch Lab). Só o
+> `apps_script/Code.gs` segue esse ranking novo; o `portwatch_notify.py` abaixo ainda usa a
+> pontuação antiga e mostra outro líder.
 
 Não precisa instalar nada além do Python. O script lê o mesmo arquivo de dados que o site
 usa (`/data/tracker.json`) e calcula a porcentagem com a mesma fórmula do site.
